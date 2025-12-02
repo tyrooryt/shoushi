@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI 隔空手势书写系统</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background-color: #222;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    }
+    #output_canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      /* 镜像显示，让书写更自然 */
+      transform: scaleX(-1);
+    }
+    #video_container {
+      display: none; /* 隐藏原始视频元素 */
+    }
+    
+    /* UI 面板样式 */
+    #ui_panel {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      background: rgba(255, 255, 255, 0.95);
+      padding: 25px;
+      border-radius: 15px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.2);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      visibility: hidden; /* 初始隐藏 */
+      transition: opacity 0.3s;
+      z-index: 100;
+    }
+    .ui-row {
+      display: flex;
+      gap: 15px;
+      align-items: center;
+      justify-content: center;
+    }
+    .ui-label {
+      font-weight: bold;
+      color: #555;
+      min-width: 50px;
+    }
+    button {
+      padding: 10px 20px;
+      border: 2px solid #ddd;
+      background: #fff;
+      cursor: pointer;
+      border-radius: 8px;
+      font-size: 14px;
+      transition: all 0.2s;
+    }
+    button.selected {
+      background-color: #4CAF50;
+      color: white;
+      border-color: #4CAF50;
+    }
+    .color-swatch {
+      width: 35px;
+      height: 35px;
+      border-radius: 50%;
+      cursor: pointer;
+      border: 3px solid transparent;
+      box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+      transition: transform 0.2s;
+    }
+    .color-swatch.selected {
+      border-color: #333;
+      transform: scale(1.1);
+    }
+    #loading {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      color: white; font-size: 24px;
+      z-index: 200;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading">系统加载中，请稍候...</div>
+  <div id="video_container">
+    <video id="input_video"></video>
+  </div>
+  <canvas id="output_canvas"></canvas>
+
+  <div id="ui_panel">
+    <div class="ui-row">
+      <span class="ui-label">工具:</span>
+      <button id="btn_pen" class="selected">✏️ 画笔</button>
+      <button id="btn_eraser">🧼 橡皮擦</button>
+    </div>
+    <div class="ui-row" id="color_picker">
+      <span class="ui-label">颜色:</span>
+      <div class="color-swatch selected" style="background-color: #ff4757;" data-color="#ff4757"></div>
+      <div class="color-swatch" style="background-color: #2ed573;" data-color="#2ed573"></div>
+      <div class="color-swatch" style="background-color: #1e90ff;" data-color="#1e90ff"></div>
+      <div class="color-swatch" style="background-color: #ffa502;" data-color="#ffa502"></div>
+      <div class="color-swatch" style="background-color: #ffffff;" data-color="#ffffff"></div>
+    </div>
+    <div class="ui-row" id="size_picker">
+      <span class="ui-label">大小:</span>
+      <button data-size="5" class="selected">小</button>
+      <button data-size="10">中</button>
+      <button data-size="20">大</button>
+    </div>
+  </div>
+
+  <script>
+    const videoElement = document.getElementById('input_video');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const uiPanel = document.getElementById('ui_panel');
+    const loadingMsg = document.getElementById('loading');
+
+    // 设置画布尺寸为全屏
+    canvasElement.width = window.innerWidth;
+    canvasElement.height = window.innerHeight;
+
+    // 应用状态变量
+    let isMenuOpen = false;
+    let lastMenuToggleTime = 0;
+    let currentTool = 'pen';
+    let currentColor = '#ff4757';
+    let currentLineWidth = 5;
+    let isWriting = false;
+    let strokes = []; // 存储所有笔画的数组
+    let currentStroke = null; // 当前正在书写的笔画
+    let particles = []; // 用于消散特效的粒子数组
+    let canvasScale = 1; // 当前缩放比例
+    let lastPinchDistance = null; // 用于计算缩放
+
+    // 初始化 MediaPipe Hands
+    const hands = new Hands({locateFile: (file) => {
+      return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+    hands.setOptions({
+      maxNumHands: 2, // 允许检测两只手以进行缩放操作
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.7
+    });
+    hands.onResults(onResults);
+
+    // 设置摄像头
+    const camera = new Camera(videoElement, {
+      onFrame: async () => {
+        await hands.send({image: videoElement});
+      },
+      width: 1280,
+      height: 720
+    });
+    camera.start()
+      .then(() => {
+        loadingMsg.style.display = 'none';
+      })
+      .catch(err => {
+        loadingMsg.textContent = '无法访问摄像头，请检查权限。';
+        console.error(err);
+      });
+
+    // --- 辅助函数 ---
+
+    // 计算两个关键点之间的距离
+    function calculateDistance(p1, p2) {
+      return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    }
+
+    // 将归一化坐标转换为画布坐标 (考虑镜像)
+    function toCanvasCoords(landmark) {
+      return {
+        x: (1 - landmark.x) * canvasElement.width,
+        y: landmark.y * canvasElement.height
+      };
+    }
+
+    // 检测是否张开手掌 (简单逻辑：检查五个指尖是否都远离手腕)
+    function isPalmOpen(landmarks) {
+      const wrist = landmarks[0];
+      const fingerTips = [4, 8, 12, 16, 20]; // 拇指、食指、中指、无名指、小指指尖
+      const fingerPIPs = [2, 6, 10, 14, 18]; // 对应的近端指间关节
+      let extendedCount = 0;
+      for (let i = 0; i < 5; i++) {
+        // 如果指尖到手腕的距离大于关节到手腕的距离，认为手指伸直
+        if (calculateDistance(landmarks[fingerTips[i]], wrist) > calculateDistance(landmarks[fingerPIPs[i]], wrist) * 1.2) {
+            extendedCount++;
+        }
+      }
+      return extendedCount >= 4; // 允许一个手指的误差
+    }
+
+    // 检测是否捏合 (食指和拇指)
+    function isPinching(landmarks) {
+      const thumbTip = landmarks[4];
+      const indexTip = landmarks[8];
+      return calculateDistance(thumbTip, indexTip) < 0.05;
+    }
+
+    // 检测是否是剪刀手 (食指和中指伸直且分开)
+    function isScissors(landmarks) {
+      const indexTip = landmarks[8];
+      const middleTip = landmarks[12];
+      const ringTip = landmarks[16];
+      // 食指和中指远离，且其他手指不伸直
+      const fingersApart = calculateDistance(indexTip, middleTip) > 0.1;
+      const ringFolded = calculateDistance(ringTip, landmarks[0]) < calculateDistance(landmarks[14], landmarks[0]);
+      return fingersApart && ringFolded && !isPinching(landmarks);
+    }
+
+    // --- 主循环逻辑 ---
+    function onResults(results) {
+      // 1. 清空画布并绘制背景
+      canvasCtx.save();
+      canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+      // 由于CSS镜像了，这里需要反向镜像回来绘制内容，否则文字是反的
+      canvasCtx.scale(-1, 1); 
+      canvasCtx.translate(-canvasElement.width, 0);
+      
+      // 绘制现有的笔画和特效粒子
+      drawStrokes();
+      drawParticles();
+
+      // 2. 处理手势
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const numHands = results.multiHandLandmarks.length;
+
+        // --- 双手逻辑 (缩放) ---
+        if (numHands === 2) {
+            const hand1 = results.multiHandLandmarks[0];
+            const hand2 = results.multiHandLandmarks[1];
+            // 获取两只手食指指尖的画布坐标
+            const index1 = toCanvasCoords(hand1[8]);
+            const index2 = toCanvasCoords(hand2[8]);
+            const newDist = calculateDistance(index1, index2);
+
+            if (lastPinchDistance !== null) {
+                const zoomFactor = newDist / lastPinchDistance;
+                canvasScale *= zoomFactor;
+                // 限制缩放范围
+                canvasScale = Math.max(0.5, Math.min(canvasScale, 3));
+            }
+            lastPinchDistance = newDist;
+            
+            // 绘制视觉反馈线
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(index1.x, index1.y);
+            canvasCtx.lineTo(index2.x, index2.y);
+            canvasCtx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.stroke();
+        } else {
+            lastPinchDistance = null;
+        }
+
+        // --- 单手逻辑 (主要手) ---
+        // 默认使用第一只检测到的手
+        const landmarks = results.multiHandLandmarks[0];
+        const indexTipCanvas = toCanvasCoords(landmarks[8]);
+
+        // 绘制手势光标
+        canvasCtx.beginPath();
+        canvasCtx.arc(indexTipCanvas.x, indexTipCanvas.y, 10, 0, 2 * Math.PI);
+        let cursorColor = 'rgba(255, 255, 255, 0.8)';
+        if (isPinching(landmarks)) cursorColor = '#4CAF50'; // 捏合时变绿
+        if (isScissors(landmarks)) cursorColor = '#2196F3'; // 剪刀手时变蓝
+        canvasCtx.fillStyle = cursorColor;
+        canvasCtx.fill();
+
+        // 检测张开手掌以切换菜单
+        if (isPalmOpen(landmarks)) {
+            const now = Date.now();
+            if (now - lastMenuToggleTime > 1000) { // 1秒冷却时间防止闪烁
+                isMenuOpen = !isMenuOpen;
+                uiPanel.style.visibility = isMenuOpen ? 'visible' : 'hidden';
+                lastMenuToggleTime = now;
+            }
+        }
+
+        if (isMenuOpen) {
+            // --- 菜单开启模式：处理 UI 交互 ---
+            isWriting = false; // 打开菜单时停止书写
+            // 将食指坐标镜像回来用于UI交互检测
+            const mirroredCursor = { x: canvasElement.width - indexTipCanvas.x, y: indexTipCanvas.y };
+            handleUIInteraction(mirroredCursor);
+        } else {
+            // --- 菜单关闭模式：处理书写和消散 ---
+            if (isScissors(landmarks)) {
+                // 触发消散特效
+                dissolveStrokes();
+            } else if (isPinching(landmarks)) {
+                // 开始或继续书写
+                if (!isWriting) {
+                    isWriting = true;
+                    currentStroke = {
+                        points: [],
+                        color: currentTool === 'eraser' ? 'rgba(0,0,0,0)' : currentColor,
+                        width: currentLineWidth,
+                        tool: currentTool
+                    };
+                    strokes.push(currentStroke);
+                }
+                // 将屏幕坐标转换为画布的虚拟坐标（考虑缩放），实现“写在纸上”的效果
+                // 并考虑镜像
+                const mirroredX = canvasElement.width - indexTipCanvas.x;
+                const transformedPoint = {
+                    x: (mirroredX - canvasElement.width / 2) / canvasScale + canvasElement.width / 2,
+                    y: (indexTipCanvas.y - canvasElement.height / 2) / canvasScale + canvasElement.height / 2
+                };
+                currentStroke.points.push(transformedPoint);
+            } else {
+                // 停止书写
+                isWriting = false;
+                currentStroke = null;
+            }
+        }
+      }
+      canvasCtx.restore();
+    }
+
+    // --- 绘图与特效函数 ---
+
+    function drawStrokes() {
+        canvasCtx.save();
+        // 应用缩放变换，以画布中心为基点
+        canvasCtx.translate(canvasElement.width / 2, canvasElement.height / 2);
+        canvasCtx.scale(canvasScale, canvasScale);
+        canvasCtx.translate(-canvasElement.width / 2, -canvasElement.height / 2);
+
+        for (const stroke of strokes) {
+            if (stroke.points.length < 2) continue;
+            canvasCtx.beginPath();
+            canvasCtx.lineWidth = stroke.width;
+            canvasCtx.strokeStyle = stroke.color;
+            canvasCtx.lineCap = 'round';
+            canvasCtx.lineJoin = 'round';
+            
+            // 如果是橡皮擦，使用 globalCompositeOperation 实现擦除
+            if (stroke.tool === 'eraser') {
+                canvasCtx.globalCompositeOperation = 'destination-out';
+            } else {
+                canvasCtx.globalCompositeOperation = 'source-over';
+            }
+
+            canvasCtx.moveTo(stroke.points[0].x, stroke.points[0].y);
+            // 使用二次贝塞尔曲线使线条更平滑
+            for (let i = 1; i < stroke.points.length - 1; i++) {
+                const p0 = stroke.points[i];
+                const p1 = stroke.points[i+1];
+                const midPoint = {x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2};
+                canvasCtx.quadraticCurveTo(p0.x, p0.y, midPoint.x, midPoint.y);
+            }
+            // 连接最后一个点
+            const lastPoint = stroke.points[stroke.points.length-1];
+            canvasCtx.lineTo(lastPoint.x, lastPoint.y);
+            canvasCtx.stroke();
+        }
+        canvasCtx.restore();
+    }
+
+    function dissolveStrokes() {
+        if (strokes.length === 0) return;
+        // 将所有笔画的点转换为粒子
+        for (const stroke of strokes) {
+            if (stroke.tool === 'eraser') continue; // 不消散橡皮擦痕迹
+            for (let i = 0; i < stroke.points.length; i += 3) { // 采样点以减少粒子数量
+                particles.push({
+                    x: stroke.points[i].x,
+                    y: stroke.points[i].y,
+                    vx: (Math.random() - 0.5) * 4, // 随机横向速度
+                    vy: Math.random() * 2 + 2,     // 向下速度
+                    color: stroke.color,
+                    alpha: 1.0,
+                    size: Math.random() * stroke.width / 2 + 2
+                });
+            }
+        }
+        strokes = []; // 清空笔画
+    }
+
+    function drawParticles() {
+        if (particles.length === 0) return;
+        canvasCtx.save();
+        // 粒子同样需要应用缩放
+        canvasCtx.translate(canvasElement.width / 2, canvasElement.height / 2);
+        canvasCtx.scale(canvasScale, canvasScale);
+        canvasCtx.translate(-canvasElement.width / 2, -canvasElement.height / 2);
+        
+        for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i];
+            p.x += p.vx;
+            p.y += p.vy;
+            p.alpha -= 0.02; // 逐渐透明
+
+            if (p.alpha <= 0) {
+                particles.splice(i, 1); // 移除不可见粒子
+                continue;
+            }
+
+            canvasCtx.globalAlpha = p.alpha;
+            canvasCtx.beginPath();
+            canvasCtx.arc(p.x, p.y, p.size, 0, 2 * Math.PI);
+            canvasCtx.fillStyle = p.color;
+            canvasCtx.fill();
+        }
+        canvasCtx.restore();
+    }
+
+    // --- UI 交互函数 ---
+    function handleUIInteraction(cursorPos) {
+        // 碰撞检测辅助函数
+        function isOver(element) {
+            const rect = element.getBoundingClientRect();
+            return cursorPos.x > rect.left && cursorPos.x < rect.right &&
+                   cursorPos.y > rect.top && cursorPos.y < rect.bottom;
+        }
+
+        // 1. 工具选择
+        if (isOver(document.getElementById('btn_pen'))) {
+            currentTool = 'pen';
+            updateUISelection('btn_pen', 'button');
+        } else if (isOver(document.getElementById('btn_eraser'))) {
+            currentTool = 'eraser';
+            updateUISelection('btn_eraser', 'button');
+        }
+
+        // 2. 颜色选择
+        const colorSwatches = document.querySelectorAll('.color-swatch');
+        for (const swatch of colorSwatches) {
+            if (isOver(swatch)) {
+                currentColor = swatch.dataset.color;
+                updateUISelection(swatch, 'color');
+            }
+        }
+
+        // 3. 大小选择
+        const sizeButtons = document.querySelectorAll('#size_picker button');
+        for (const btn of sizeButtons) {
+            if (isOver(btn)) {
+                currentLineWidth = parseInt(btn.dataset.size);
+                updateUISelection(btn, 'size');
+            }
+        }
+    }
+
+    // 更新 UI 选中状态的视觉反馈
+    function updateUISelection(selectedElementOrId, type) {
+        let selector, selectedClass;
+        if (type === 'button') {
+            selector = '#ui_panel button:not(#size_picker button)';
+            selectedClass = 'selected';
+        } else if (type === 'size') {
+            selector = '#size_picker button';
+            selectedClass = 'selected';
+        } else if (type === 'color') {
+            selector = '.color-swatch';
+            selectedClass = 'selected';
+        }
+
+        document.querySelectorAll(selector).forEach(el => el.classList.remove(selectedClass));
+        const element = typeof selectedElementOrId === 'string' ? document.getElementById(selectedElementOrId) : selectedElementOrId;
+        element.classList.add(selectedClass);
+    }
+
+    // 处理窗口大小调整
+    window.addEventListener('resize', () => {
+        canvasElement.width = window.innerWidth;
+        canvasElement.height = window.innerHeight;
+    });
+  </script>
+</body>
+</html>
